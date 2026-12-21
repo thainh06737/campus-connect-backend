@@ -80,14 +80,20 @@ async function reserve(eventId, userId, booking) {
   await transaction(pool, async client => {
     const event = (await client.query('SELECT * FROM events WHERE id=$1 FOR UPDATE',[eventId])).rows[0];
     const occupied = (await client.query('SELECT COALESCE(SUM(guest_count),0)::int AS total FROM rsvps WHERE event_id=$1 AND user_id<>$2',[eventId,userId])).rows[0].total;
-    if (!event || new Date(event.starts_at)<=new Date() || booking.arrivalAt<new Date() || booking.arrivalAt>new Date(event.starts_at) || occupied+booking.guestCount>event.capacity) fail(409,'The event is full or your arrival time is no longer available.');
+    if (!event || new Date(event.starts_at)<=new Date()) fail(409,'This event has already started.');
+    const startsAt = new Date(event.starts_at).getTime();
+    const arrivalAt = booking.arrivalAt.getTime();
+    if (arrivalAt <= Date.now() || arrivalAt < startsAt - 30 * 60000 || arrivalAt > startsAt) {
+      fail(409,'Choose a future arrival time within 30 minutes before the event starts.');
+    }
+    if (occupied+booking.guestCount>event.capacity) fail(409,'There are not enough seats available for your group.');
     await client.query('INSERT INTO rsvps(user_id,event_id,guest_count,arrival_at,accessibility_support,reservation_note) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,event_id) DO UPDATE SET guest_count=EXCLUDED.guest_count,arrival_at=EXCLUDED.arrival_at,accessibility_support=EXCLUDED.accessibility_support,reservation_note=EXCLUDED.reservation_note',[userId,eventId,booking.guestCount,booking.arrivalAt,booking.accessibilitySupport,booking.note]);
   });
 }
 
 async function api(req, path) {
   const method = req.method;
-  if (method === 'GET' && path === '/') return [200,{name:'Campus Connect API',health:'/api/health',engine:'PostgreSQL'}];
+  if (method === 'GET' && path === '/') return [200,{name:'Campus Connect API',health:'/api/health',engine:'PostgreSQL',revision:process.env.RENDER_GIT_COMMIT?.slice(0,7)}];
   if (method === 'GET' && path === '/api/health') {
     try {
       const { connected } = await first('SELECT 1 AS connected');
