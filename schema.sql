@@ -51,8 +51,18 @@ CREATE TABLE IF NOT EXISTS notifications (
  event_id integer REFERENCES events(id), title varchar(150) NOT NULL, body varchar(500) NOT NULL,
  read_at timestamptz, created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+ALTER TABLE events ADD COLUMN IF NOT EXISTS duration_days integer NOT NULL DEFAULT 1 CHECK(duration_days BETWEEN 1 AND 7);
+ALTER TABLE rsvps ADD COLUMN IF NOT EXISTS session_at timestamptz;
+UPDATE rsvps r SET session_at=date_trunc('milliseconds',e.starts_at) FROM events e WHERE e.id=r.event_id AND r.session_at IS NULL;
+ALTER TABLE rsvps ALTER COLUMN session_at SET NOT NULL;
+CREATE TABLE IF NOT EXISTS schema_migrations (version varchar(80) PRIMARY KEY);
 CREATE OR REPLACE FUNCTION notify_event_updated() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+ IF NEW.starts_at IS DISTINCT FROM OLD.starts_at THEN
+  UPDATE rsvps SET session_at=session_at + (date_trunc('milliseconds',NEW.starts_at)-date_trunc('milliseconds',OLD.starts_at)),
+    arrival_at=arrival_at + (date_trunc('milliseconds',NEW.starts_at)-date_trunc('milliseconds',OLD.starts_at))
+  WHERE event_id=NEW.id;
+ END IF;
  IF NEW.starts_at IS DISTINCT FROM OLD.starts_at OR NEW.venue IS DISTINCT FROM OLD.venue THEN
   INSERT INTO notifications(user_id,event_id,title,body)
   SELECT user_id,NEW.id,'Event updated','The time or venue of '||NEW.title||' has changed. Open the event for details.'

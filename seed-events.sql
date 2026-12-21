@@ -28,4 +28,8 @@ FROM (VALUES
 ) AS seed(id, title, category, venue, days_ahead, description, capacity)
 WHERE NOT EXISTS (SELECT 1 FROM events WHERE id = seed.id);
 
+UPDATE events SET duration_days=3 WHERE id IN (2,8)
+ AND NOT EXISTS(SELECT 1 FROM schema_migrations WHERE version='multi-day-events-v1');
+INSERT INTO schema_migrations(version) VALUES('multi-day-events-v1') ON CONFLICT DO NOTHING;
+
 

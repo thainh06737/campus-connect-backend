@@ -67,27 +67,48 @@ async function auth(req) {
   return { id: session.user_id, tokenHash };
 }
 
-const eventQuery = `SELECT e.*,
+const sessionOptions = `WITH session_options AS (
+  SELECT e.id AS event_id, date_trunc('milliseconds',e.starts_at) + day.n * INTERVAL '1 day' AS starts_at,
+    e.capacity - COALESCE((SELECT SUM(r.guest_count) FROM rsvps r WHERE r.event_id=e.id
+      AND r.session_at=date_trunc('milliseconds',e.starts_at) + day.n * INTERVAL '1 day'),0) AS seats_left
+  FROM events e CROSS JOIN LATERAL generate_series(0,e.duration_days-1) AS day(n)
+) `;
+const eventQuery = sessionOptions + `SELECT e.*,
+  e.starts_at AS series_starts_at,
+  date_trunc('milliseconds',e.starts_at) + (e.duration_days-1)*INTERVAL '1 day' AS registration_closes_at,
+  COALESCE(mine.session_at,next_session.starts_at,date_trunc('milliseconds',e.starts_at) + (e.duration_days-1)*INTERVAL '1 day') AS starts_at,
+  mine.session_at AS booking_session_at,
+  (SELECT json_agg(json_build_object('starts_at',s.starts_at,'seats_left',s.seats_left) ORDER BY s.starts_at)
+    FROM session_options s WHERE s.event_id=e.id) AS sessions,
   CASE WHEN EXISTS (SELECT 1 FROM saved WHERE user_id = @userId AND event_id = e.id) THEN 1 ELSE 0 END AS saved,
   CASE WHEN mine.user_id IS NOT NULL THEN 1 ELSE 0 END AS attending,
-  e.capacity - COALESCE((SELECT SUM(guest_count) FROM rsvps WHERE event_id = e.id), 0) AS seats_left,
+  COALESCE(selected.seats_left,0) AS seats_left,
   mine.guest_count AS booking_guest_count, mine.arrival_at, mine.accessibility_support,
   mine.reservation_note, mine.created_at AS reservation_created_at
   FROM events e
-  LEFT JOIN rsvps mine ON mine.event_id = e.id AND mine.user_id = @userId`;
+  LEFT JOIN rsvps mine ON mine.event_id = e.id AND mine.user_id = @userId
+  LEFT JOIN LATERAL (SELECT s.* FROM session_options s WHERE s.event_id=e.id AND s.starts_at>CURRENT_TIMESTAMP
+    ORDER BY (s.seats_left>0) DESC,s.starts_at LIMIT 1) next_session ON true
+  LEFT JOIN session_options selected ON selected.event_id=e.id AND selected.starts_at=COALESCE(mine.session_at,next_session.starts_at)`;
 
 async function reserve(eventId, userId, booking) {
   await transaction(pool, async client => {
     const event = (await client.query('SELECT * FROM events WHERE id=$1 FOR UPDATE',[eventId])).rows[0];
-    const occupied = (await client.query('SELECT COALESCE(SUM(guest_count),0)::int AS total FROM rsvps WHERE event_id=$1 AND user_id<>$2',[eventId,userId])).rows[0].total;
-    if (!event || new Date(event.starts_at)<=new Date()) fail(409,'This event has already started.');
-    const startsAt = new Date(event.starts_at).getTime();
+    if (!event) fail(404,'Event not found.');
+    const sessionAt = booking.sessionAt || new Date(event.starts_at);
+    const startsAt = sessionAt.getTime();
+    const dayOffset = (startsAt-new Date(event.starts_at).getTime())/86400000;
+    if (!Number.isInteger(dayOffset) || dayOffset<0 || dayOffset>=event.duration_days) fail(400,'Choose a day from this event schedule.');
+    if(startsAt<=Date.now()) fail(409,'This event day has already started. Choose a later day.');
+    const occupied = (await client.query('SELECT COALESCE(SUM(guest_count),0)::int AS total FROM rsvps WHERE event_id=$1 AND user_id<>$2 AND session_at=$3',[eventId,userId,sessionAt])).rows[0].total;
     const arrivalAt = booking.arrivalAt.getTime();
     if (arrivalAt <= Date.now() || arrivalAt < startsAt - 30 * 60000 || arrivalAt > startsAt) {
       fail(409,'Choose a future arrival time within 30 minutes before the event starts.');
     }
     if (occupied+booking.guestCount>event.capacity) fail(409,'There are not enough seats available for your group.');
-    await client.query('INSERT INTO rsvps(user_id,event_id,guest_count,arrival_at,accessibility_support,reservation_note) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,event_id) DO UPDATE SET guest_count=EXCLUDED.guest_count,arrival_at=EXCLUDED.arrival_at,accessibility_support=EXCLUDED.accessibility_support,reservation_note=EXCLUDED.reservation_note',[userId,eventId,booking.guestCount,booking.arrivalAt,booking.accessibilitySupport,booking.note]);
+    const existing=(await client.query('SELECT session_at,checked_in_at FROM rsvps WHERE user_id=$1 AND event_id=$2',[userId,eventId])).rows[0];
+    if(existing?.checked_in_at && new Date(existing.session_at).getTime()!==startsAt) fail(409,'You have already checked in. Your attendance day cannot be changed.');
+    await client.query('INSERT INTO rsvps(user_id,event_id,guest_count,arrival_at,accessibility_support,reservation_note,session_at) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,event_id) DO UPDATE SET guest_count=EXCLUDED.guest_count,arrival_at=EXCLUDED.arrival_at,accessibility_support=EXCLUDED.accessibility_support,reservation_note=EXCLUDED.reservation_note,session_at=EXCLUDED.session_at',[userId,eventId,booking.guestCount,booking.arrivalAt,booking.accessibilitySupport,booking.note,sessionAt]);
   });
 }
 
@@ -158,7 +179,7 @@ async function api(req, path) {
       const profile = await first('SELECT name,email,major,interests,avatar_jpeg FROM users WHERE id=@userId',{userId:user.id});
       profile.avatar = profile.avatar_jpeg?.toString('base64') ?? null;
       delete profile.avatar_jpeg;
-      profile.history = (await run('SELECT e.title,e.starts_at,r.checked_in_at FROM rsvps r JOIN events e ON e.id=r.event_id WHERE r.user_id=@userId ORDER BY e.starts_at DESC',{userId:user.id})).recordset;
+      profile.history = (await run('SELECT e.title,r.session_at AS starts_at,r.checked_in_at FROM rsvps r JOIN events e ON e.id=r.event_id WHERE r.user_id=@userId ORDER BY r.session_at DESC',{userId:user.id})).recordset;
       return [200,profile];
     }
   }
@@ -222,8 +243,8 @@ async function api(req, path) {
     return [200,{ok:true}];
   }
   if (path==='/api/waitlist' && method==='GET') {
-    return [200,(await run(`SELECT w.*,e.title,e.starts_at,
-      e.capacity-COALESCE((SELECT SUM(guest_count) FROM rsvps WHERE event_id=e.id),0) AS seats_left
+    return [200,(await run(sessionOptions + `SELECT w.*,e.title,e.starts_at,
+      COALESCE((SELECT MAX(s.seats_left) FROM session_options s WHERE s.event_id=e.id AND s.starts_at>CURRENT_TIMESTAMP),0) AS seats_left
       FROM waitlist w JOIN events e ON e.id=w.event_id WHERE w.user_id=@userId ORDER BY w.created_at`,{userId:user.id})).recordset];
   }
 
@@ -248,9 +269,9 @@ async function api(req, path) {
     else {
       const result = await transaction(pool,async client => {
         const event=(await client.query('SELECT * FROM events WHERE id=$1 FOR UPDATE',[eventId])).rows[0];
-        const seats=(await client.query('SELECT COALESCE(SUM(guest_count),0)::int AS total FROM rsvps WHERE event_id=$1',[eventId])).rows[0].total;
+        const available=(await query(client,sessionOptions+'SELECT 1 FROM session_options WHERE event_id=@eventId AND starts_at>CURRENT_TIMESTAMP AND seats_left>0 LIMIT 1',{eventId})).recordset.length;
         const registered=(await client.query('SELECT 1 FROM rsvps WHERE event_id=$1 AND user_id=$2',[eventId,user.id])).rowCount;
-        if(!event || new Date(event.starts_at)<=new Date() || event.capacity>seats || registered) return {allowed:false};
+        if(!event || new Date(event.starts_at).getTime()+(event.duration_days-1)*86400000<=Date.now() || available || registered) return {allowed:false};
         await client.query('INSERT INTO waitlist(user_id,event_id) VALUES($1,$2) ON CONFLICT DO NOTHING',[user.id,eventId]);
         return {allowed:true};
       });
@@ -266,7 +287,7 @@ async function api(req, path) {
   if (action==='check-in' && method==='POST') {
     const input=await body(req);
     if (input.code !== 'campus-checkin:'+eventId) fail(400,'This QR belongs to another event.');
-    const result=await run(`UPDATE rsvps r SET checked_in_at=COALESCE(r.checked_in_at,CURRENT_TIMESTAMP) FROM events e WHERE e.id=r.event_id AND r.user_id=@userId AND r.event_id=@eventId AND e.starts_at BETWEEN (CURRENT_TIMESTAMP + INTERVAL '-3 hours') AND (CURRENT_TIMESTAMP + INTERVAL '2 hours')`,parameters);
+    const result=await run(`UPDATE rsvps r SET checked_in_at=COALESCE(r.checked_in_at,CURRENT_TIMESTAMP) FROM events e WHERE e.id=r.event_id AND r.user_id=@userId AND r.event_id=@eventId AND r.session_at BETWEEN (CURRENT_TIMESTAMP + INTERVAL '-3 hours') AND (CURRENT_TIMESTAMP + INTERVAL '2 hours')`,parameters);
     if (!result.rowsAffected[0]) fail(409,'Check-in opens 2 hours before the event and closes 3 hours after it starts.');
     return [200,{ok:true}];
   }
@@ -274,11 +295,10 @@ async function api(req, path) {
     if (method === 'DELETE') {
       const table = action === 'saved' ? 'saved' : 'rsvps';
       await run(`DELETE FROM ${table} WHERE user_id = @userId AND event_id = @eventId`, parameters);
-      if (action==='rsvp') await run(`INSERT INTO notifications(user_id,event_id,title,body)
+      if (action==='rsvp') await run(sessionOptions + `INSERT INTO notifications(user_id,event_id,title,body)
         SELECT w.user_id,w.event_id,'A place is available','Open the event to register. Places are confirmed when you register.'
         FROM waitlist w JOIN events e ON e.id=w.event_id
-        WHERE w.event_id=@eventId AND e.starts_at>CURRENT_TIMESTAMP
-        AND e.capacity>COALESCE((SELECT SUM(guest_count) FROM rsvps WHERE event_id=@eventId),0)
+        WHERE w.event_id=@eventId AND EXISTS(SELECT 1 FROM session_options s WHERE s.event_id=e.id AND s.starts_at>CURRENT_TIMESTAMP AND s.seats_left>0)
         AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.user_id=w.user_id AND n.event_id=w.event_id AND n.title='A place is available' AND n.read_at IS NULL)`,parameters);
       return [200, { ok: true }];
     }
@@ -287,13 +307,15 @@ async function api(req, path) {
         const input = await body(req);
         const guestCount = input.guestCount;
         const arrivalAt = new Date(input.arrivalAt);
+        const sessionAt = input.sessionAt == null ? null : new Date(input.sessionAt);
+        if (sessionAt && !Number.isFinite(sessionAt.getTime())) fail(400,'Choose a valid event day.');
         const accessibilitySupport = input.accessibilitySupport === true;
         const note = string(input.note);
         if (!Number.isInteger(guestCount) || guestCount < 1 || guestCount > 10) fail(400, 'Choose 1 to 10 attendees.');
         if (typeof input.accessibilitySupport !== 'boolean') fail(400, 'Choose whether accessibility support is needed.');
         if (!Number.isFinite(arrivalAt.getTime())) fail(400, 'Choose a valid arrival date and time.');
         if (note.length > 300) fail(400, 'The note must be 300 characters or fewer.');
-        await reserve(eventId, user.id, { guestCount, arrivalAt, accessibilitySupport, note: note || null });
+        await reserve(eventId, user.id, { guestCount, arrivalAt, sessionAt, accessibilitySupport, note: note || null });
         await run(`DELETE FROM waitlist WHERE event_id=@eventId AND user_id=@userId;
           INSERT INTO notifications(user_id,event_id,title,body) VALUES(@userId,@eventId,'Registration confirmed','Your event registration has been saved.')`,parameters);
       } else {
